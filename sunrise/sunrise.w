@@ -37,11 +37,25 @@ The algorithm accounts for:
 
 @c
 @<Header files@>@;
+#include "sunrise.h"
+@<Global constants@>@;
+#ifndef SUNRISE_NO_MAIN
+@<Main program@>@;
+#endif
+@<Function implementations@>@;
+
+@ The types and prototypes are written to a separate header, {\tt sunrise.h},
+so that other programs can call the calculations directly. The iPhone app
+(see the section on the iPhone App) imports this header into Swift, and compiles
+{\tt sunrise.c} with |SUNRISE_NO_MAIN| defined to leave out the command-line
+|main|.
+
+@(sunrise.h@>=
+#ifndef SUNRISE_H
+#define SUNRISE_H
 @<Type definitions@>@;
 @<Function prototypes@>@;
-@<Global constants@>@;
-@<Main program@>@;
-@<Function implementations@>@;
+#endif
 
 @ The program requires standard C libraries for mathematical operations,
 input/output, and time handling.
@@ -101,6 +115,16 @@ typedef struct {
     SunTimes geometric;  /* Point source, no atmospheric refraction */
 } SunTimesSet;
 
+typedef struct {
+    SunTimesSet times;
+    double standard_sunshine;   /* Hours of sunshine (NOAA), or -1 if unavailable */
+    double geometric_sunshine;  /* Hours of sunshine (geometric), or -1 if unavailable */
+    SunTime solar_noon;         /* Local clock time of solar noon */
+    double noon_elevation;      /* Degrees above the horizon at solar noon */
+    const char *tz_name;        /* For example "PST" */
+    const char *tz_full_name;   /* For example "Pacific Standard Time" */
+} SunReport;
+
 @* Main Program.
 The main program parses command-line arguments for latitude, longitude,
 and date, then calculates and displays the sunrise and sunset times.
@@ -130,10 +154,8 @@ int main(int argc, char *argv[]) {
     @<Parse timezone argument@>@;
     @<Validate input parameters@>@;
 
-    /* Determine if DST is in effect for the given date */
-    is_dst = is_daylight_saving_time(year, month, day);
-
-    SunTimesSet times = calculate_sun_times(latitude, longitude, year, month, day);
+    SunReport report = compute_sun_report(latitude, longitude, year, month, day,
+                                          selected_timezone);
 
     @<Display results@>@;
 
@@ -187,24 +209,14 @@ atmospheric refraction, using a zenith of exactly 90$^\circ$).
 
 @<Display results@>=
 {
-    const char *tz_name;
-    const char *tz_full_name;
-    if (selected_timezone == TZ_PACIFIC) {
-        tz_name = is_dst ? "PDT" : "PST";
-        tz_full_name = is_dst ? "Pacific Daylight Time" : "Pacific Standard Time";
-    } else if (selected_timezone == TZ_ALASKA) {
-        tz_name = is_dst ? "AKDT" : "AKST";
-        tz_full_name = is_dst ? "Alaska Daylight Time" : "Alaska Standard Time";
-    } else {
-        tz_name = "UTC";
-        tz_full_name = "Coordinated Universal Time";
-    }
+    const char *tz_name = report.tz_name;
+    SunTimesSet times = report.times;
 
     printf("Location: %.4f\260 %s, %.4f\260 %s\n",
            fabs(latitude), latitude >= 0 ? "N" : "S",
            fabs(longitude), longitude >= 0 ? "E" : "W");
     printf("Date: %04d-%02d-%02d\n", year, month, day);
-    printf("Times shown in %s\n\n", tz_full_name);
+    printf("Times shown in %s\n\n", report.tz_full_name);
 
     /* --- NOAA Standard (with atmospheric refraction) --- */
     printf("=== NOAA Standard (zenith 90.833\260: refraction + solar disc) ===\n");
@@ -221,7 +233,7 @@ atmospheric refraction, using a zenith of exactly 90$^\circ$).
         printf("Sunset:  No sunset (polar night or midnight sun)\n");
     }
     {
-        double sunshine = calculate_total_sunshine(times.standard.sunrise, times.standard.sunset);
+        double sunshine = report.standard_sunshine;
         if (sunshine >= 0) {
             int sunshine_hours = (int)sunshine;
             double sunshine_minutes = (sunshine - sunshine_hours) * 60.0;
@@ -247,7 +259,7 @@ atmospheric refraction, using a zenith of exactly 90$^\circ$).
         printf("Sunset:  No sunset (polar night or midnight sun)\n");
     }
     {
-        double sunshine = calculate_total_sunshine(times.geometric.sunrise, times.geometric.sunset);
+        double sunshine = report.geometric_sunshine;
         if (sunshine >= 0) {
             int sunshine_hours = (int)sunshine;
             double sunshine_minutes = (sunshine - sunshine_hours) * 60.0;
@@ -260,9 +272,8 @@ atmospheric refraction, using a zenith of exactly 90$^\circ$).
 
     /* --- Solar Noon Elevation --- */
     {
-        SunTime noon_time;
-        double noon_elev = calculate_solar_noon_elevation(latitude, longitude,
-                                                          year, month, day, &noon_time);
+        SunTime noon_time = report.solar_noon;
+        double noon_elev = report.noon_elevation;
         printf("\n=== Solar Noon ===\n");
         if (noon_time.valid) {
             printf("Local time of solar noon: %02d:%07.4f %s\n",
@@ -293,6 +304,8 @@ double get_timezone_offset(void);
 double calculate_solar_noon_elevation(double lat, double lng,
                                       int year, int month, int day,
                                       SunTime *noon_time);
+SunReport compute_sun_report(double lat, double lng, int year, int month, int day,
+                             char tz);
 
 @ The Julian day @^Julian Day@> is a continuous count of days since the beginning of
 the Julian Period. It's used as a standard reference for astronomical
@@ -519,6 +532,9 @@ void utc_to_local_time(double utc_time, SunTime *result) {
 @ Calculate the total sunshine duration for the day. This computes the
 difference between sunset and sunrise times, returning the result in hours
 to four decimal places. Returns $-1.0$ if either sunrise or sunset is invalid.
+Sunset can fall after midnight on the clock of the chosen timezone (San Diego
+seen in UTC, for example), so a sunset earlier than sunrise is moved to the
+next day.
 
 @<Function implementations@>=
 double calculate_total_sunshine(SunTime sunrise, SunTime sunset) {
@@ -531,6 +547,7 @@ double calculate_total_sunshine(SunTime sunrise, SunTime sunset) {
     double sunset_minutes = sunset.hour * 60.0 + sunset.minute;
 
     /* Calculate difference in minutes and convert to hours */
+    if (sunset_minutes < sunrise_minutes) sunset_minutes += 24.0 * 60.0;
     double sunshine_hours = (sunset_minutes - sunrise_minutes) / 60.0;
 
     return sunshine_hours;
@@ -613,6 +630,42 @@ double calculate_solar_noon_elevation(double lat, double lng,
     return RAD_TO_DEG(asin(sin_elev));
 }
 
+@ Gather everything the program reports for one location, date, and timezone.
+Both front ends call this function: the command-line |main| and the iPhone app.
+It sets |selected_timezone| and |is_dst|, which |get_timezone_offset| reads, so
+it must not be called from two threads at once.
+
+@<Function implementations@>=
+SunReport compute_sun_report(double lat, double lng, int year, int month, int day,
+                             char tz) {
+    SunReport report;
+
+    selected_timezone = tz;
+    /* Determine if DST is in effect for the given date */
+    is_dst = is_daylight_saving_time(year, month, day);
+
+    report.times = calculate_sun_times(lat, lng, year, month, day);
+    report.standard_sunshine = calculate_total_sunshine(report.times.standard.sunrise,
+                                                        report.times.standard.sunset);
+    report.geometric_sunshine = calculate_total_sunshine(report.times.geometric.sunrise,
+                                                         report.times.geometric.sunset);
+    report.noon_elevation = calculate_solar_noon_elevation(lat, lng, year, month, day,
+                                                           &report.solar_noon);
+
+    if (selected_timezone == TZ_PACIFIC) {
+        report.tz_name = is_dst ? "PDT" : "PST";
+        report.tz_full_name = is_dst ? "Pacific Daylight Time" : "Pacific Standard Time";
+    } else if (selected_timezone == TZ_ALASKA) {
+        report.tz_name = is_dst ? "AKDT" : "AKST";
+        report.tz_full_name = is_dst ? "Alaska Daylight Time" : "Alaska Standard Time";
+    } else {
+        report.tz_name = "UTC";
+        report.tz_full_name = "Coordinated Universal Time";
+    }
+
+    return report;
+}
+
 @* Daylight Saving Time Calculation.
 @^Timezone@>
 US Daylight Saving Time rules (since 2007):
@@ -678,6 +731,19 @@ int is_daylight_saving_time(int year, int month, int day) {
 
     return 0;  /* Should not reach here */
 }
+
+@* iPhone App.
+The directory {\tt ios} holds an iPhone app built from this program. The Xcode
+project compiles the {\tt sunrise.c} and {\tt sunrise.h} produced by {\tt ctangle}
+from this file, with |SUNRISE_NO_MAIN| defined, so every number the app shows
+comes from the code documented here. The app calls |compute_sun_report| and
+displays the same fields that the command-line program prints.
+
+The user interface is written in Swift, in SwiftUI, and is kept in ordinary
+{\tt .swift} files in {\tt ios/Sunrise} rather than in this document, because
+{\tt ctangle} and {\tt cweave} parse their input as C. Run {\tt make code} before
+opening the project in Xcode, and {\tt make ios} to build it for the iPhone
+simulator from the command line.
 
 @* Glossary.
 The following astronomical and computational terms are used in this program.
